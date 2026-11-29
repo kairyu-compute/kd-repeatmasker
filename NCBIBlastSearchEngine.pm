@@ -962,6 +962,11 @@ sub _computeSearchParameters {
   if ( defined( $value = $this->getCores() ) ) {
     $p{'num_threads'} = $value;
   }
+  elsif ( defined $ENV{'PUMIMASK_RMBLAST_THREADS'}
+          && $ENV{'PUMIMASK_RMBLAST_THREADS'} =~ /^([1-9]\d*)$/ )
+  {
+    $p{'num_threads'} = $1 + 0;
+  }
   else {
     $p{'num_threads'} = 4;
   }

@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "release/**"]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  verify:
+    name: verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-15
+          - ubuntu-24.04-arm
+          - ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Dfam RMBlast 3.1.0 engine
+        shell: bash
+        run: |
+          git clone --depth 1 --branch 3.1.0 https://github.com/Dfam-consortium/RMBlast.git "${RUNNER_TEMP}/rmblast-src"
+          cargo build --release --bin rmblastn --manifest-path "${RUNNER_TEMP}/rmblast-src/Cargo.toml"
+          mkdir -p "${RUNNER_TEMP}/rmblast-bin"
+          cp "${RUNNER_TEMP}/rmblast-src/target/release/rmblastn" "${RUNNER_TEMP}/rmblast-bin/rmblastn"
+          echo "PUMIMASK_RMBLAST_DIR=${RUNNER_TEMP}/rmblast-bin" >> "${GITHUB_ENV}"
+          "${RUNNER_TEMP}/rmblast-bin/rmblastn" -version
+
+      - name: Run PumiMask syntax, doctor, budget, and end-to-end masking tests
+        shell: bash
+        run: |
+          chmod +x pumimask tests/ci_pumimask_test.py
+          make check
+          python3 tests/ci_pumimask_test.py

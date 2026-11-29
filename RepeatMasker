@@ -566,7 +566,7 @@ if ( defined $options{'nolow'} ) {
         "         TE families that contain short stretches of them.\n\n";
 }
 
-if ( !-e $TRF_PRGM ) {
+if ( !$options{'nolow'} && !-e $TRF_PRGM ) {
   die "TRF program not configured! This version of RepeatMasker requires a\n"
       . "local installatoin of TRF.  Please visit:\n"
       . "               http://tandem.bu.edu/trf/trf.html\n"

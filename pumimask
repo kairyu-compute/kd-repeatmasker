@@ -1,0 +1,710 @@
+#!/usr/bin/env perl
+#
+# PumiMask 0.1.0rc1 - Kairyu Compute CLI wrapper and resource-budgeted
+# front end for Dfam-consortium/RepeatMasker v4.2.6 (OSL-2.1).
+#
+# Preserves all upstream RepeatMasker scripts, modules, matrices, and OSL-2.1
+# licensing while adding zero-configure RMBlast (2.x C++ and 3.x Rust/patched)
+# auto-discovery, --doctor diagnostics, and Advisory --memory-budget planning.
+
+use strict;
+use warnings;
+use FindBin;
+use File::Basename qw(basename dirname);
+use File::Spec;
+use File::Temp qw(tempdir);
+use Cwd qw(abs_path);
+use POSIX qw(floor);
+
+our $PUMIMASK_VERSION    = "0.1.0rc1";
+our $UPSTREAM_VERSION    = "v4.2.6";
+our $UPSTREAM_COMMIT     = "74d2b41c9f2378773e7d42c7f7aac88f7f8df840";
+
+sub resolve_home {
+    if ( defined $ENV{'PUMIMASK_HOME'} && -f "$ENV{'PUMIMASK_HOME'}/RepeatMasker" ) {
+        return abs_path( $ENV{'PUMIMASK_HOME'} );
+    }
+    if ( -f "$FindBin::RealBin/RepeatMasker" ) {
+        return $FindBin::RealBin;
+    }
+    my $share = File::Spec->catdir( $FindBin::RealBin, "..", "share", "pumimask" );
+    if ( -f "$share/RepeatMasker" ) {
+        return abs_path($share);
+    }
+    die "[PumiMask] Error: cannot locate RepeatMasker installation directory (set PUMIMASK_HOME).\n";
+}
+
+sub find_in_path {
+    my (@names) = @_;
+    my $path_env = $ENV{'PATH'} // "";
+    for my $name (@names) {
+        for my $dir ( split /:/, $path_env ) {
+            next if $dir eq "";
+            my $cand = File::Spec->catfile( $dir, $name );
+            return abs_path($cand) if -x $cand && !-d $cand;
+        }
+    }
+    return undef;
+}
+
+sub parse_byte_size {
+    my ($raw) = @_;
+    die "[PumiMask] Error: --memory-budget requires a size such as 8G, 16G, 32G, or 4096M.\n"
+        if !defined $raw || $raw eq "";
+    if ( $raw =~ /^\s*(\d+(?:\.\d+)?)\s*([KkMmGgTt])?(i?[Bb])?\s*$/ ) {
+        my ( $num, $unit ) = ( $1 + 0, uc( $2 // "" ) );
+        die "[PumiMask] Error: --memory-budget must be positive (got '$raw').\n"
+            if $num <= 0;
+        my %mult = (
+            ""  => 1,
+            "K" => 1024,
+            "M" => 1024 * 1024,
+            "G" => 1024 * 1024 * 1024,
+            "T" => 1024 * 1024 * 1024 * 1024,
+        );
+        return int( $num * $mult{$unit} );
+    }
+    die "[PumiMask] Error: invalid --memory-budget value '$raw' (expected e.g. 8G, 16G, 32G, 4096M).\n";
+}
+
+sub detect_host_cpus {
+    if ( $^O eq "darwin" ) {
+        my $c = `sysctl -n hw.logicalcpu 2>/dev/null`;
+        return $1 + 0 if defined $c && $c =~ /(\d+)/ && $1 > 0;
+    }
+    else {
+        my $c = `nproc 2>/dev/null`;
+        return $1 + 0 if defined $c && $c =~ /(\d+)/ && $1 > 0;
+    }
+    return 4;
+}
+
+sub detect_host_ram_bytes {
+    if ( $^O eq "darwin" ) {
+        my $b = `sysctl -n hw.memsize 2>/dev/null`;
+        return $1 + 0 if defined $b && $b =~ /(\d+)/ && $1 > 0;
+    }
+    elsif ( open my $fh, "<", "/proc/meminfo" ) {
+        while ( my $line = <$fh> ) {
+            if ( $line =~ /^MemTotal:\s+(\d+)\s+kB/ ) {
+                close $fh;
+                return $1 * 1024;
+            }
+        }
+        close $fh;
+    }
+    return undef;
+}
+
+sub resolve_rmblastn {
+    my ( $home, $cli_rmblastn, $cli_rmblast_dir ) = @_;
+    my @candidates;
+
+    push @candidates, $cli_rmblastn          if defined $cli_rmblastn && $cli_rmblastn ne "";
+    push @candidates, $ENV{'PUMIMASK_RMBLASTN'}
+        if defined $ENV{'PUMIMASK_RMBLASTN'} && $ENV{'PUMIMASK_RMBLASTN'} ne "";
+
+    my $prefer_patched = ( $ENV{'PUMIMASK_PREFER_PATCHED'} // "" ) eq "1";
+    my @bin_order      = $prefer_patched
+        ? ( "rmblastn-patched", "rmblastn" )
+        : ( "rmblastn", "rmblastn-patched" );
+
+    for my $dir ( $cli_rmblast_dir, $ENV{'PUMIMASK_RMBLAST_DIR'}, $ENV{'RMBLAST_DIR'} ) {
+        next unless defined $dir && $dir ne "";
+        for my $b (@bin_order) {
+            push @candidates, File::Spec->catfile( $dir, $b );
+        }
+    }
+
+    for my $cand (@candidates) {
+        return abs_path($cand) if -x $cand && !-d $cand;
+    }
+
+    my $from_path = find_in_path(@bin_order);
+    return $from_path if defined $from_path;
+
+    # Fallback to RepeatMaskerConfig.pm value if present on disk.
+    my $cfg_path = File::Spec->catfile( $home, "RepeatMaskerConfig.pm" );
+    if ( -r $cfg_path && open my $fh, "<", $cfg_path ) {
+        local $/;
+        my $txt = <$fh>;
+        close $fh;
+        if ( $txt =~ /'RMBLAST_DIR'\s*=>\s*\{.*?'value'\s*=>\s*'([^']+)'/s ) {
+            my $d = $1;
+            for my $b (@bin_order) {
+                my $cand = File::Spec->catfile( $d, $b );
+                return abs_path($cand) if -x $cand && !-d $cand;
+            }
+        }
+    }
+
+    return undef;
+}
+
+sub probe_rmblastn {
+    my ($bin) = @_;
+    my %info = (
+        found             => 0,
+        path              => $bin // "",
+        version_raw       => "",
+        major_version     => 0,
+        engine_kind       => "missing",
+        has_mt_window_mb  => 0,
+    );
+    return \%info unless defined $bin && -x $bin;
+
+    my $ver = `"$bin" -version 2>&1`;
+    if ( !defined $ver || $ver !~ /rmblast/i ) {
+        $ver = `"$bin" --version 2>&1`;
+    }
+    $ver //= "";
+    $ver =~ s/^\s+|\s+$//g;
+    my ($first_line) = split /\r?\n/, $ver;
+    $first_line //= "";
+
+    $info{found}       = 1;
+    $info{version_raw} = $first_line;
+    if ( $first_line =~ /(\d+)\.(\d+)\.(\d+)/ ) {
+        $info{major_version} = $1 + 0;
+        if ( $1 >= 3 ) {
+            my $help = `"$bin" --help 2>&1`;
+            $info{has_mt_window_mb} = ( defined $help && $help =~ /--mt-window-mb/ ) ? 1 : 0;
+            $info{engine_kind} = $info{has_mt_window_mb}
+                ? "RMBlast 3.x (Rust, Kairyu patched)"
+                : "RMBlast 3.x (Rust, stock)";
+        }
+        else {
+            $info{engine_kind} = "NCBI RMBlast 2.x (C++)";
+        }
+    }
+    else {
+        $info{engine_kind} = "unknown";
+    }
+    return \%info;
+}
+
+sub resolve_trf {
+    my ( $home, $cli_trf ) = @_;
+    for my $cand ( $cli_trf, $ENV{'PUMIMASK_TRF_PRGM'}, $ENV{'TRF_PRGM'} ) {
+        return abs_path($cand) if defined $cand && $cand ne "" && -x $cand && !-d $cand;
+    }
+    my $from_path = find_in_path( "tollertr", "trf" );
+    return $from_path if defined $from_path;
+
+    my $cfg_path = File::Spec->catfile( $home, "RepeatMaskerConfig.pm" );
+    if ( -r $cfg_path && open my $fh, "<", $cfg_path ) {
+        local $/;
+        my $txt = <$fh>;
+        close $fh;
+        if ( $txt =~ /'TRF_PRGM'\s*=>\s*\{.*?'value'\s*=>\s*'([^']+)'/s ) {
+            my $cand = $1;
+            return abs_path($cand) if -x $cand && !-d $cand;
+        }
+    }
+    return undef;
+}
+
+sub resolve_famdb_dir {
+    my ( $home, $cli_famdb ) = @_;
+    for my $cand ( $cli_famdb, $ENV{'FAMDB_DIR'} ) {
+        return $cand if defined $cand;
+    }
+    my $cfg_path = File::Spec->catfile( $home, "RepeatMaskerConfig.pm" );
+    if ( -r $cfg_path && open my $fh, "<", $cfg_path ) {
+        local $/;
+        my $txt = <$fh>;
+        close $fh;
+        if ( $txt =~ /'FAMDB_DIR'\s*=>\s*\{.*?'value'\s*=>\s*'([^']*)'/s ) {
+            return $1;
+        }
+    }
+    return "";
+}
+
+sub compute_budget_plan {
+    my ( $budget_bytes, $host_cpus, $lib_path, $rm_info, $user_pa, $user_frag ) = @_;
+    my $budget_gib   = $budget_bytes / ( 1024 * 1024 * 1024 );
+    my $usable_bytes = int( $budget_bytes * 0.70 );
+
+    my $lib_bytes = 10 * 1024 * 1024; # 10 MiB conservative default library size
+    if ( defined $lib_path && -f $lib_path ) {
+        my $sz = -s $lib_path;
+        $lib_bytes = $sz if defined $sz && $sz > 0;
+    }
+
+    my ( $tier, $rec_frag, $rm_threads, $max_pa_tier );
+    if ( $budget_gib <= 4.5 ) {
+        $tier        = "4GiB";
+        $rec_frag    = 60000;
+        $rm_threads  = $host_cpus >= 2 ? 2 : 1;
+        $max_pa_tier = 1;
+    }
+    elsif ( $budget_gib <= 8.5 ) {
+        $tier        = "8GiB";
+        $rec_frag    = 60000;
+        $rm_threads  = $host_cpus >= 4 ? 4 : $host_cpus;
+        $max_pa_tier = 2;
+    }
+    elsif ( $budget_gib <= 16.5 ) {
+        $tier        = "16GiB";
+        $rec_frag    = 100000;
+        $rm_threads  = $host_cpus >= 4 ? 4 : $host_cpus;
+        $max_pa_tier = 4;
+    }
+    else {
+        $tier        = "32GiB+";
+        $rec_frag    = 200000;
+        $rm_threads  = $host_cpus >= 4 ? 4 : $host_cpus;
+        $max_pa_tier = 8;
+    }
+
+    my $frag_bp = defined $user_frag ? $user_frag : $rec_frag;
+
+    # Per-worker RAM estimate grounded in RMBlast 3.1.0 qualification slopes:
+    # - Patched RMBlast 3.x: ~2.0 B/bp library + 36 MiB base + 3.0 B/bp query chunk + 40 MiB Perl worker
+    # - Stock RMBlast 3.x:   ~4.1 B/bp library + 36 MiB base + 3.0 B/bp query chunk + 40 MiB Perl worker
+    # - Classic RMBlast 2.x: ~2.5 B/bp library + 80 MiB base + 3.0 B/bp query chunk + 40 MiB Perl worker
+    my $lib_mult = 4.1;
+    my $base_mib = 76;
+    if ( $rm_info->{major_version} >= 3 && $rm_info->{has_mt_window_mb} ) {
+        $lib_mult = 2.0;
+        $base_mib = 76;
+    }
+    elsif ( $rm_info->{major_version} == 2 ) {
+        $lib_mult = 2.5;
+        $base_mib = 120;
+    }
+    my $per_worker_bytes =
+        ( $base_mib * 1024 * 1024 ) + int( $lib_bytes * $lib_mult ) + int( $frag_bp * 3 );
+
+    my $max_pa_ram = floor( $usable_bytes / $per_worker_bytes );
+    $max_pa_ram = 1 if $max_pa_ram < 1;
+
+    my $max_pa_cpu = floor( $host_cpus / $rm_threads );
+    $max_pa_cpu = 1 if $max_pa_cpu < 1;
+
+    my $rec_pa = $max_pa_tier;
+    $rec_pa = $max_pa_ram if $max_pa_ram < $rec_pa;
+    $rec_pa = $max_pa_cpu if $max_pa_cpu < $rec_pa;
+    $rec_pa = 1           if $rec_pa < 1;
+
+    my $effective_pa = defined $user_pa ? $user_pa : $rec_pa;
+    my $advisory_warning = "";
+    if ( defined $user_pa && $user_pa > $max_pa_ram ) {
+        $advisory_warning = sprintf(
+            "Requested -pa %d exceeds estimated Advisory RAM ceiling (%d workers at %.1f MiB/worker for %.2f GiB usable budget).",
+            $user_pa, $max_pa_ram, $per_worker_bytes / ( 1024 * 1024 ), $usable_bytes / ( 1024**3 )
+        );
+    }
+
+    return {
+        mode                       => "Advisory",
+        tier                       => $tier,
+        budget_bytes               => $budget_bytes,
+        budget_gib                 => sprintf( "%.2f", $budget_gib ) + 0,
+        usable_budget_gib          => sprintf( "%.2f", $usable_bytes / ( 1024**3 ) ) + 0,
+        host_cpus                  => $host_cpus,
+        library_bytes              => $lib_bytes,
+        engine_kind                => $rm_info->{engine_kind},
+        est_per_worker_mib         => sprintf( "%.2f", $per_worker_bytes / ( 1024 * 1024 ) ) + 0,
+        recommended_pa             => $rec_pa,
+        effective_pa               => $effective_pa,
+        recommended_frag_bp        => $rec_frag,
+        effective_frag_bp          => $frag_bp,
+        rmblast_num_threads        => $rm_threads,
+        total_worker_threads       => $effective_pa * $rm_threads,
+        est_peak_tree_mib          => sprintf( "%.2f", ( $effective_pa * $per_worker_bytes ) / ( 1024 * 1024 ) ) + 0,
+        warning                    => $advisory_warning,
+    };
+}
+
+sub json_escape {
+    my ($s) = @_;
+    $s //= "";
+    $s =~ s/\\/\\\\/g;
+    $s =~ s/"/\\"/g;
+    $s =~ s/\n/\\n/g;
+    $s =~ s/\r/\\r/g;
+    $s =~ s/\t/\\t/g;
+    return $s;
+}
+
+sub print_usage {
+    print <<"USAGE";
+PumiMask $PUMIMASK_VERSION (RepeatMasker $UPSTREAM_VERSION, OSL-2.1)
+
+Usage:
+  pumimask [pumimask options] [RepeatMasker options] <seqfile(s).fa>
+  pumimask --doctor [--json]
+  pumimask --memory-budget <SIZE> --budget-plan [-lib <lib.fa>]
+  pumimask --version
+
+PumiMask options:
+  --version, -V              Show PumiMask, upstream RepeatMasker, and RMBlast versions
+  --doctor                   Check Perl, RepeatMaskerConfig.pm, RMBlast, TRF/TollerTR, and host RAM
+  --json                     Emit machine-readable JSON for --doctor or --budget-plan
+  --memory-budget <SIZE>     Advisory RAM budget (e.g. 8G, 16G, 32G, 4096M); computes safe -pa,
+                             -frag chunk size, and RMBlast -num_threads without overwriting user flags
+  --budget-plan              Print the Advisory resource plan and exit without running RepeatMasker
+  --rmblast-dir <DIR>        Directory containing rmblastn (or rmblastn-patched)
+  --rmblastn <PATH>          Explicit path to rmblastn or rmblastn-patched binary
+  --trf-prgm <PATH>          Explicit path to trf or tollertr binary
+  --help, -h                 Show this help message (use 'RepeatMasker -h' for full upstream manual)
+
+Environment overrides:
+  PUMIMASK_RMBLASTN          Explicit rmblastn / rmblastn-patched binary path
+  PUMIMASK_RMBLAST_DIR       Directory searched first for rmblastn
+  PUMIMASK_PREFER_PATCHED=1  Prefer rmblastn-patched over stock rmblastn when both exist in one dir
+  PUMIMASK_TRF_PRGM          Explicit trf / tollertr executable path
+  PUMIMASK_RMBLAST_THREADS   Override RMBlast --num-threads per RepeatMasker worker
+
+All other options (such as -lib, -species, -pa, -frag, -nolow, -no_is, -dir, -gff, -xsmall)
+are forwarded directly to upstream RepeatMasker $UPSTREAM_VERSION.
+USAGE
+}
+
+my $home = resolve_home();
+
+# Parse PumiMask options while preserving all RepeatMasker arguments in order.
+my $opt_version     = 0;
+my $opt_help        = 0;
+my $opt_doctor      = 0;
+my $opt_json        = 0;
+my $opt_budget_plan = 0;
+my $opt_budget_raw;
+my $opt_rmblast_dir;
+my $opt_rmblastn;
+my $opt_trf_prgm;
+my $opt_famdb_dir;
+my $opt_lib;
+my $opt_pa;
+my $opt_frag;
+my $opt_engine;
+my $opt_nolow = 0;
+my @rm_args;
+
+my @argv = @ARGV;
+my $i    = 0;
+while ( $i < @argv ) {
+    my $a = $argv[$i];
+    if ( $a eq "--version" || $a eq "-V" ) {
+        $opt_version = 1;
+    }
+    elsif ( $a eq "--help" || $a eq "-h" ) {
+        $opt_help = 1;
+    }
+    elsif ( $a eq "--doctor" ) {
+        $opt_doctor = 1;
+    }
+    elsif ( $a eq "--json" ) {
+        $opt_json = 1;
+    }
+    elsif ( $a eq "--budget-plan" ) {
+        $opt_budget_plan = 1;
+    }
+    elsif ( $a eq "--memory-budget" || $a eq "-memory-budget" ) {
+        die "[PumiMask] Error: --memory-budget requires a value.\n" if $i + 1 >= @argv;
+        $opt_budget_raw = $argv[ ++$i ];
+    }
+    elsif ( $a =~ /^--?memory-budget=(.+)$/ ) {
+        $opt_budget_raw = $1;
+    }
+    elsif ( $a eq "--rmblast-dir" || $a eq "-rmblast_dir" || $a eq "--rmblast_dir" ) {
+        die "[PumiMask] Error: $a requires a directory path.\n" if $i + 1 >= @argv;
+        $opt_rmblast_dir = $argv[ ++$i ];
+    }
+    elsif ( $a =~ /^--?rmblast[-_]dir=(.+)$/ ) {
+        $opt_rmblast_dir = $1;
+    }
+    elsif ( $a eq "--rmblastn" ) {
+        die "[PumiMask] Error: --rmblastn requires a binary path.\n" if $i + 1 >= @argv;
+        $opt_rmblastn = $argv[ ++$i ];
+    }
+    elsif ( $a =~ /^--rmblastn=(.+)$/ ) {
+        $opt_rmblastn = $1;
+    }
+    elsif ( $a eq "--trf-prgm" || $a eq "-trf_prgm" || $a eq "--trf_prgm" ) {
+        die "[PumiMask] Error: $a requires a binary path.\n" if $i + 1 >= @argv;
+        $opt_trf_prgm = $argv[ ++$i ];
+    }
+    elsif ( $a =~ /^--?trf[-_]prgm=(.+)$/ ) {
+        $opt_trf_prgm = $1;
+    }
+    elsif ( $a eq "-famdb_dir" || $a eq "--famdb_dir" || $a eq "--famdb-dir" ) {
+        die "[PumiMask] Error: $a requires a directory path.\n" if $i + 1 >= @argv;
+        $opt_famdb_dir = $argv[ ++$i ];
+        push @rm_args, "-famdb_dir", $opt_famdb_dir;
+    }
+    elsif ( $a eq "-lib" || $a eq "--lib" ) {
+        die "[PumiMask] Error: -lib requires a FASTA library path.\n" if $i + 1 >= @argv;
+        $opt_lib = $argv[ ++$i ];
+        push @rm_args, "-lib", $opt_lib;
+    }
+    elsif ( $a eq "-pa" || $a eq "-parallel" || $a eq "--parallel" ) {
+        die "[PumiMask] Error: $a requires an integer.\n" if $i + 1 >= @argv;
+        $opt_pa = $argv[ ++$i ] + 0;
+        push @rm_args, $a, $opt_pa;
+    }
+    elsif ( $a eq "-frag" || $a eq "--frag" ) {
+        die "[PumiMask] Error: $a requires an integer.\n" if $i + 1 >= @argv;
+        $opt_frag = $argv[ ++$i ] + 0;
+        push @rm_args, $a, $opt_frag;
+    }
+    elsif ( $a eq "-e" || $a eq "-engine" || $a eq "--engine" ) {
+        die "[PumiMask] Error: $a requires an engine name.\n" if $i + 1 >= @argv;
+        $opt_engine = $argv[ ++$i ];
+        push @rm_args, $a, $opt_engine;
+    }
+    elsif ( $a eq "-nolow" || $a eq "--nolow" ) {
+        $opt_nolow = 1;
+        push @rm_args, $a;
+    }
+    else {
+        push @rm_args, $a;
+    }
+    $i++;
+}
+
+if ($opt_help) {
+    print_usage();
+    exit 0;
+}
+
+my $rmblast_bin = resolve_rmblastn( $home, $opt_rmblastn, $opt_rmblast_dir );
+my $rm_info     = probe_rmblastn($rmblast_bin);
+
+if ($opt_version) {
+    my $eng = $rm_info->{found} ? $rm_info->{version_raw} : "not found";
+    print "PumiMask $PUMIMASK_VERSION (RepeatMasker $UPSTREAM_VERSION, OSL-2.1, upstream "
+        . substr( $UPSTREAM_COMMIT, 0, 7 )
+        . "; rmblastn: $eng)\n";
+    exit 0;
+}
+
+my $trf_bin    = resolve_trf( $home, $opt_trf_prgm );
+my $famdb_dir  = resolve_famdb_dir( $home, $opt_famdb_dir );
+my $host_cpus  = detect_host_cpus();
+my $host_ram   = detect_host_ram_bytes();
+
+if ($opt_doctor) {
+    my $cfg_ok = 0;
+    {
+        local @INC = ( $home, @INC );
+        eval { require RepeatMaskerConfig; $cfg_ok = 1; };
+    }
+    my $rm_script_ok = ( -f "$home/RepeatMasker" && -r "$home/RepeatMasker" ) ? 1 : 0;
+    my $trf_ok       = defined $trf_bin ? 1 : 0;
+    my $famdb_ok     = ( defined $famdb_dir && $famdb_dir ne "" && -d $famdb_dir ) ? 1 : 0;
+    my $ram_gib      = defined $host_ram ? sprintf( "%.2f", $host_ram / ( 1024**3 ) ) : "unknown";
+    my $ready        = ( $cfg_ok && $rm_script_ok && $rm_info->{found} ) ? 1 : 0;
+
+    if ($opt_json) {
+        printf(
+            "{\n"
+            . "  \"tool\": \"pumimask\",\n"
+            . "  \"version\": \"%s\",\n"
+            . "  \"upstream_version\": \"%s\",\n"
+            . "  \"license\": \"OSL-2.1\",\n"
+            . "  \"perl_version\": \"%s\",\n"
+            . "  \"repeatmasker_config_ok\": %s,\n"
+            . "  \"repeatmasker_script_ok\": %s,\n"
+            . "  \"rmblastn_found\": %s,\n"
+            . "  \"rmblastn_path\": \"%s\",\n"
+            . "  \"rmblastn_version\": \"%s\",\n"
+            . "  \"rmblastn_engine_kind\": \"%s\",\n"
+            . "  \"trf_found\": %s,\n"
+            . "  \"trf_path\": \"%s\",\n"
+            . "  \"famdb_configured\": %s,\n"
+            . "  \"host_cpus\": %d,\n"
+            . "  \"host_ram_gib\": %s,\n"
+            . "  \"ready\": %s\n"
+            . "}\n",
+            json_escape($PUMIMASK_VERSION),
+            json_escape($UPSTREAM_VERSION),
+            json_escape("$^V"),
+            $cfg_ok ? "true" : "false",
+            $rm_script_ok ? "true" : "false",
+            $rm_info->{found} ? "true" : "false",
+            json_escape( $rm_info->{path} ),
+            json_escape( $rm_info->{version_raw} ),
+            json_escape( $rm_info->{engine_kind} ),
+            $trf_ok ? "true" : "false",
+            json_escape( $trf_bin // "" ),
+            $famdb_ok ? "true" : "false",
+            $host_cpus,
+            ( $ram_gib eq "unknown" ? "null" : $ram_gib ),
+            $ready ? "true" : "false"
+        );
+    }
+    else {
+        print "PumiMask $PUMIMASK_VERSION Doctor (RepeatMasker $UPSTREAM_VERSION, OSL-2.1)\n";
+        print "  Perl interpreter      : $^X ($^V)\n";
+        print "  RepeatMaskerConfig.pm : " . ( $cfg_ok ? "OK" : "MISSING/INVALID" ) . "\n";
+        print "  RepeatMasker script   : " . ( $rm_script_ok ? "OK" : "MISSING" ) . "\n";
+        print "  RMBlast engine        : "
+            . ( $rm_info->{found}
+                ? "OK [$rm_info->{engine_kind}] ($rm_info->{version_raw}) at $rm_info->{path}"
+                : "MISSING (set PUMIMASK_RMBLAST_DIR, PUMIMASK_RMBLASTN, or add rmblastn to PATH)" )
+            . "\n";
+        print "  TRF / TollerTR        : "
+            . ( $trf_ok
+                ? "OK ($trf_bin)"
+                : "NOT FOUND (optional when using -nolow; install tollertr/trf for simple-repeat masking)" )
+            . "\n";
+        print "  FamDB                 : "
+            . ( $famdb_ok
+                ? "OK ($famdb_dir)"
+                : "NOT CONFIGURED (not needed for -lib custom library masking)" )
+            . "\n";
+        print "  Host resources        : $host_cpus logical CPUs, ${ram_gib} GiB RAM\n";
+        print "  Status                : " . ( $ready ? "READY" : "NOT READY" ) . "\n";
+    }
+    exit( $ready ? 0 : 1 );
+}
+
+my $plan;
+if ( defined $opt_budget_raw || $opt_budget_plan ) {
+    my $budget_bytes = defined $opt_budget_raw
+        ? parse_byte_size($opt_budget_raw)
+        : ( $host_ram // ( 16 * 1024 * 1024 * 1024 ) );
+    $plan = compute_budget_plan( $budget_bytes, $host_cpus, $opt_lib, $rm_info, $opt_pa, $opt_frag );
+
+    if ($opt_budget_plan) {
+        if ($opt_json) {
+            printf(
+                "{\n"
+                . "  \"mode\": \"%s\",\n"
+                . "  \"tier\": \"%s\",\n"
+                . "  \"budget_gib\": %.2f,\n"
+                . "  \"usable_budget_gib\": %.2f,\n"
+                . "  \"host_cpus\": %d,\n"
+                . "  \"engine_kind\": \"%s\",\n"
+                . "  \"est_per_worker_mib\": %.2f,\n"
+                . "  \"recommended_pa\": %d,\n"
+                . "  \"effective_pa\": %d,\n"
+                . "  \"recommended_frag_bp\": %d,\n"
+                . "  \"effective_frag_bp\": %d,\n"
+                . "  \"rmblast_num_threads\": %d,\n"
+                . "  \"total_worker_threads\": %d,\n"
+                . "  \"est_peak_tree_mib\": %.2f,\n"
+                . "  \"warning\": \"%s\"\n"
+                . "}\n",
+                json_escape( $plan->{mode} ),
+                json_escape( $plan->{tier} ),
+                $plan->{budget_gib},
+                $plan->{usable_budget_gib},
+                $plan->{host_cpus},
+                json_escape( $plan->{engine_kind} ),
+                $plan->{est_per_worker_mib},
+                $plan->{recommended_pa},
+                $plan->{effective_pa},
+                $plan->{recommended_frag_bp},
+                $plan->{effective_frag_bp},
+                $plan->{rmblast_num_threads},
+                $plan->{total_worker_threads},
+                $plan->{est_peak_tree_mib},
+                json_escape( $plan->{warning} )
+            );
+        }
+        else {
+            print "PumiMask Advisory Memory Budget Plan ($plan->{tier}, $plan->{budget_gib} GiB budget, $plan->{usable_budget_gib} GiB usable)\n";
+            print "  Engine                : $plan->{engine_kind}\n";
+            print "  Parallel workers (-pa): $plan->{effective_pa} (recommended: $plan->{recommended_pa})\n";
+            print "  Chunk size (-frag)    : $plan->{effective_frag_bp} bp (recommended: $plan->{recommended_frag_bp} bp)\n";
+            print "  RMBlast threads/job   : $plan->{rmblast_num_threads} (total threads: $plan->{total_worker_threads})\n";
+            print "  Est. peak tree RAM    : $plan->{est_peak_tree_mib} MiB ($plan->{est_per_worker_mib} MiB/worker)\n";
+            print "  Warning               : $plan->{warning}\n" if $plan->{warning} ne "";
+        }
+        exit 0;
+    }
+}
+
+if ( !@rm_args ) {
+    print_usage();
+    exit 1;
+}
+
+# Prepare RepeatMasker invocation arguments.
+my @exec_args;
+
+# Default to RMBlast engine unless caller explicitly requested another engine.
+my $effective_engine = $opt_engine // "rmblast";
+if ( !defined $opt_engine ) {
+    push @exec_args, "-e", "rmblast";
+}
+
+# Wire RMBlast directory seamlessly (creating a temporary symlink shim if the
+# binary filename is e.g. rmblastn-patched instead of rmblastn).
+my $shim_dir;
+if ( $effective_engine eq "rmblast" || $effective_engine eq "ncbi" ) {
+    if ( !$rm_info->{found} ) {
+        die "[PumiMask] Error: rmblastn binary not found. Set PUMIMASK_RMBLAST_DIR, PUMIMASK_RMBLASTN, or add rmblastn to PATH (run 'pumimask --doctor').\n";
+    }
+    my $rm_dir;
+    if ( basename( $rm_info->{path} ) eq "rmblastn" ) {
+        $rm_dir = dirname( $rm_info->{path} );
+    }
+    else {
+        $shim_dir = tempdir( "pumimask_rmblast_XXXXXX", TMPDIR => 1, CLEANUP => 1 );
+        symlink( $rm_info->{path}, File::Spec->catfile( $shim_dir, "rmblastn" ) )
+            or die "[PumiMask] Error: failed to create rmblastn shim symlink: $!\n";
+        my $src_dir = dirname( $rm_info->{path} );
+        for my $aux (qw(makeblastdb blastdbcmd dustmasker)) {
+            my $aux_src = File::Spec->catfile( $src_dir, $aux );
+            symlink( $aux_src, File::Spec->catfile( $shim_dir, $aux ) ) if -x $aux_src;
+        }
+        $rm_dir = $shim_dir;
+    }
+    push @exec_args, "-rmblast_dir", $rm_dir;
+}
+
+# Wire TRF / TollerTR automatically when discovered, or give a clear error if required.
+if ( defined $trf_bin ) {
+    push @exec_args, "-trf_prgm", $trf_bin;
+}
+elsif ( !$opt_nolow ) {
+    die "[PumiMask] Error: TRF/TollerTR binary not found. Set PUMIMASK_TRF_PRGM, pass --trf-prgm <path>, install tollertr/trf on PATH, or pass -nolow.\n";
+}
+
+# Avoid RepeatMasker dying on an unconfigured default FAMDB_DIR when using -lib.
+if ( defined $opt_lib && !defined $opt_famdb_dir ) {
+    if ( !defined $famdb_dir || $famdb_dir eq "" || !-d $famdb_dir ) {
+        push @exec_args, "-famdb_dir", "";
+    }
+}
+
+# Apply Advisory --memory-budget defaults without overriding user-provided flags.
+if ( defined $plan ) {
+    if ( !defined $opt_pa ) {
+        push @exec_args, "-pa", $plan->{recommended_pa};
+    }
+    if ( !defined $opt_frag ) {
+        push @exec_args, "-frag", $plan->{recommended_frag_bp};
+    }
+    $ENV{'PUMIMASK_RMBLAST_THREADS'} = $plan->{rmblast_num_threads}
+        unless defined $ENV{'PUMIMASK_RMBLAST_THREADS'};
+
+    print STDERR sprintf(
+        "[PumiMask] Advisory budget=%s (%s): -pa %d -frag %d rmblast_threads=%d est_peak=%.1f MiB [%s]\n",
+        $opt_budget_raw, $plan->{tier}, $plan->{effective_pa},
+        $plan->{effective_frag_bp}, $plan->{rmblast_num_threads},
+        $plan->{est_peak_tree_mib}, $plan->{engine_kind}
+    );
+    print STDERR "[PumiMask] Advisory warning: $plan->{warning}\n" if $plan->{warning} ne "";
+}
+
+push @exec_args, @rm_args;
+
+my $rm_script = File::Spec->catfile( $home, "RepeatMasker" );
+my @cmd       = ( $^X, $rm_script, @exec_args );
+
+if ( defined $shim_dir ) {
+    my $rc = system(@cmd);
+    if ( $rc == -1 ) {
+        die "[PumiMask] Error: failed to execute RepeatMasker: $!\n";
+    }
+    exit( $rc >> 8 );
+}
+else {
+    exec(@cmd) or die "[PumiMask] Error: failed to exec RepeatMasker: $!\n";
+}
