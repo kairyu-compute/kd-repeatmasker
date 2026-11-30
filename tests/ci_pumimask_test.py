@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-contained CI and regression test suite for PumiMask 0.1.0rc1."""
+"""Self-contained CI and regression test suite for PumiMask 0.1.0rc2."""
 
 from __future__ import annotations
 
@@ -120,7 +120,7 @@ def main() -> int:
 
     # 2. --version and --help
     ver = run([str(PUMIMASK), "--version"])
-    assert "PumiMask 0.1.0rc1" in ver.stdout and "RepeatMasker v4.2.6" in ver.stdout, ver.stdout
+    assert "PumiMask 0.1.0rc2" in ver.stdout and "RepeatMasker v4.2.6" in ver.stdout, ver.stdout
     hlp = run([str(PUMIMASK), "--help"])
     assert "--memory-budget" in hlp.stdout and "--doctor" in hlp.stdout, hlp.stdout
     print(f"[PASS] --version and --help: {ver.stdout.strip()}")
@@ -148,6 +148,23 @@ def main() -> int:
         assert plan["recommended_frag_bp"] == expected_frag, plan
         assert plan["recommended_pa"] >= 1 and plan["rmblast_num_threads"] >= 1, plan
     print("[PASS] --memory-budget Advisory plans (8G / 16G / 32G)")
+
+    # 4b. Regression: kd-trf resolution on kd-only PATH and bogus --memory-budget rejection
+    with tempfile.TemporaryDirectory(prefix="pumimask-kd-") as kd_tmp:
+        kd_bin = Path(kd_tmp) / "bin"
+        kd_bin.mkdir()
+        kd_trf = kd_bin / "kd-trf"
+        kd_trf.write_text("#!/bin/sh\necho kd-trf\n", encoding="utf-8")
+        kd_trf.chmod(0o755)
+        kd_env = dict(os.environ)
+        kd_env["PATH"] = f"{kd_bin}:/usr/bin:/bin"
+        kd_env.pop("PUMIMASK_TRF_PRGM", None)
+        kd_env.pop("TRF_PRGM", None)
+        doc_kd = json.loads(run([str(PUMIMASK), "--doctor", "--json"], env=kd_env, check=False).stdout)
+        assert doc_kd["trf_found"] is True and doc_kd["trf_path"].endswith("kd-trf"), doc_kd
+        bad_mb = run([str(PUMIMASK), "--memory-budget", "bogus_xyz", "--doctor"], check=False)
+        assert bad_mb.returncode != 0 and "invalid --memory-budget" in bad_mb.stderr, bad_mb
+    print("[PASS] kd-trf PATH resolution and bogus --memory-budget rejection")
 
     # 5. End-to-end masking + parity against direct RepeatMasker invocation
     with tempfile.TemporaryDirectory(prefix="pumimask-ci-") as tmp:
@@ -234,7 +251,7 @@ def main() -> int:
         assert (prefix / "bin" / "pumimask").is_file()
         assert not (prefix / "bin" / "RepeatMasker").exists()
         inst_ver = run([str(prefix / "bin" / "pumimask"), "--version"])
-        assert "PumiMask 0.1.0rc1" in inst_ver.stdout
+        assert "PumiMask 0.1.0rc2" in inst_ver.stdout
 
         print(f"[PASS] End-to-end masking ({recalled}/{len(truth)} planted repeats, 0 diffs vs stock RepeatMasker, side-by-side install clean)")
 

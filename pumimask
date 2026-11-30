@@ -1,6 +1,6 @@
 #!/usr/bin/env perl
 #
-# PumiMask 0.1.0rc1 - Kairyu Compute CLI wrapper and resource-budgeted
+# PumiMask 0.1.0rc2 - Kairyu Compute CLI wrapper and resource-budgeted
 # front end for Dfam-consortium/RepeatMasker v4.2.6 (OSL-2.1).
 #
 # Preserves all upstream RepeatMasker scripts, modules, matrices, and OSL-2.1
@@ -16,7 +16,7 @@ use File::Temp qw(tempdir);
 use Cwd qw(abs_path);
 use POSIX qw(floor);
 
-our $PUMIMASK_VERSION    = "0.1.0rc1";
+our $PUMIMASK_VERSION    = "0.1.0rc2";
 our $UPSTREAM_VERSION    = "v4.2.6";
 our $UPSTREAM_COMMIT     = "74d2b41c9f2378773e7d42c7f7aac88f7f8df840";
 
@@ -188,7 +188,7 @@ sub resolve_trf {
     for my $cand ( $cli_trf, $ENV{'PUMIMASK_TRF_PRGM'}, $ENV{'TRF_PRGM'} ) {
         return abs_path($cand) if defined $cand && $cand ne "" && -x $cand && !-d $cand;
     }
-    my $from_path = find_in_path( "tollertr", "trf" );
+    my $from_path = find_in_path( "kd-trf", "tollertr", "trf" );
     return $from_path if defined $from_path;
 
     my $cfg_path = File::Spec->catfile( $home, "RepeatMaskerConfig.pm" );
@@ -486,6 +486,10 @@ my $famdb_dir  = resolve_famdb_dir( $home, $opt_famdb_dir );
 my $host_cpus  = detect_host_cpus();
 my $host_ram   = detect_host_ram_bytes();
 
+if ( defined $opt_budget_raw && lc($opt_budget_raw) ne "auto" ) {
+    parse_byte_size($opt_budget_raw);
+}
+
 if ($opt_doctor) {
     my $cfg_ok = 0;
     {
@@ -564,7 +568,7 @@ if ($opt_doctor) {
 
 my $plan;
 if ( defined $opt_budget_raw || $opt_budget_plan ) {
-    my $budget_bytes = defined $opt_budget_raw
+    my $budget_bytes = ( defined $opt_budget_raw && lc($opt_budget_raw) ne "auto" )
         ? parse_byte_size($opt_budget_raw)
         : ( $host_ram // ( 16 * 1024 * 1024 * 1024 ) );
     $plan = compute_budget_plan( $budget_bytes, $host_cpus, $opt_lib, $rm_info, $opt_pa, $opt_frag );
